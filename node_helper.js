@@ -84,7 +84,7 @@ module.exports = NodeHelper.create({
     return `${this.baseUrl}/?${params.toString()}`;
   },
 
-  fetchHtml: async function (url) {
+  fetchPage: async function (url) {
     const response = await fetch(url, {
       method: "GET",
       redirect: "follow",
@@ -107,7 +107,11 @@ module.exports = NodeHelper.create({
       );
     }
 
-    const html = await response.text();
+    return response.text();
+  },
+
+  fetchHtml: async function (url) {
+    const html = await this.fetchPage(url);
 
     if (!html || html.length < 1000) {
       throw new Error(
@@ -206,33 +210,93 @@ module.exports = NodeHelper.create({
     return events;
   },
 
+  // Der Nachlade-Endpunkt liefert JSON:
+  // { "0": {...}, "1": {...}, "count": 20, "moreUri": "/?..." | "disable" }
+  fetchEventPage: async function (url) {
+    const body = await this.fetchPage(url);
+    let data;
+
+    try {
+      data = JSON.parse(body);
+    } catch (error) {
+      throw new Error(
+        "Unerwartete Antwort beim Nachladen (kein JSON): " +
+          this.cleanText(body).slice(0, 200)
+      );
+    }
+
+    const events = Object.values(data || {})
+      .filter((item) => item && typeof item === "object" && item.title)
+      .map((item) => this.createEventFromJson(item));
+    const moreUri = data?.moreUri;
+
+    return {
+      events: events,
+      nextUrl:
+        typeof moreUri === "string" && moreUri !== "disable"
+          ? this.makeAbsoluteUrl(moreUri)
+          : ""
+    };
+  },
+
+  createEventFromJson: function (item) {
+    const title = this.cleanText(item.title);
+    const startDate = this.formatJsonDate(item.startDate);
+    const endDate = this.formatJsonDate(item.endDate);
+    const dateText =
+      endDate && endDate !== startDate
+        ? `${startDate} - ${endDate}`
+        : startDate;
+    const timeText = this.cleanText(item.dateString);
+    const time = /\d$/.test(timeText) ? `${timeText} Uhr` : timeText;
+    const venue = this.cleanText(item.city);
+
+    return {
+      id: item.id
+        ? `event${item.id}`
+        : this.createEventId(title, dateText, time),
+      title: title,
+      date: {
+        start_date: dateText,
+        when: this.combineDateAndTime(dateText, time)
+      },
+      time: time,
+      venue: venue,
+      address: venue,
+      link: this.makeAbsoluteUrl(item.uri),
+      thumbnail: this.makeAbsoluteUrl(item.imagePath),
+      imageCopyright: this.cleanText(item.imageCopyright),
+      source: "Veranstaltungskalender Braunschweig"
+    };
+  },
+
+  // "10.Januar" -> "10. Januar", wie in der HTML-Liste
+  formatJsonDate: function (value) {
+    return this.cleanText(value).replace(/^(\d{1,2})\.\s*/, "$1. ");
+  },
+
   loadAdditionalEvents: async function (
     initialHtml,
     initialEvents,
     maxResults
   ) {
     let events = [...initialEvents];
-    let html = initialHtml;
     let requestCount = 0;
     const maxRequests = 5;
     const visitedUrls = new Set();
+    let nextUrl = this.makeAbsoluteUrl(
+      cheerio
+        .load(initialHtml)("[data-autoload-events]")
+        .first()
+        .attr("data-autoload-events")
+    );
 
-    while (events.length < maxResults && requestCount < maxRequests) {
-      const $ = cheerio.load(html);
-      const autoloadElement = $("[data-autoload-events]").first();
-      const rawNextUrl = autoloadElement.attr("data-autoload-events");
-
-      if (!rawNextUrl) {
-        break;
-      }
-
-      const decodedUrl = this.decodeHtmlEntities(rawNextUrl);
-      const nextUrl = this.makeAbsoluteUrl(decodedUrl);
-
-      if (!nextUrl || visitedUrls.has(nextUrl)) {
-        break;
-      }
-
+    while (
+      nextUrl &&
+      !visitedUrls.has(nextUrl) &&
+      events.length < maxResults &&
+      requestCount < maxRequests
+    ) {
       visitedUrls.add(nextUrl);
       requestCount += 1;
 
@@ -242,20 +306,10 @@ module.exports = NodeHelper.create({
           nextUrl
         );
 
-        html = await this.fetchHtml(nextUrl);
+        const page = await this.fetchEventPage(nextUrl);
 
-        const additionalEvents = this.extractEventsFromHtml(html);
-
-        if (additionalEvents.length === 0) {
-          break;
-        }
-
-        const previousLength = events.length;
-        events = this.removeDuplicateEvents(events.concat(additionalEvents));
-
-        if (events.length === previousLength) {
-          break;
-        }
+        events = this.removeDuplicateEvents(events.concat(page.events));
+        nextUrl = page.nextUrl;
       } catch (error) {
         console.error(
           "MMM-EventSearch: Nachladen fehlgeschlagen:",
